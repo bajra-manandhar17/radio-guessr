@@ -26,28 +26,46 @@ const FALLBACK_SERVERS = [
   'https://fi1.api.radio-browser.info',
 ]
 
-let serverPromise: Promise<string> | null = null
+let serversPromise: Promise<string[]> | null = null
 
-// Per API guidelines: discover servers and pick one at random.
-function getServer(): Promise<string> {
-  if (!serverPromise) {
-    serverPromise = fetch('https://all.api.radio-browser.info/json/servers')
-      .then((r) => r.json())
+// Per API guidelines: discover servers and randomize the order we try them.
+function getServers(): Promise<string[]> {
+  if (!serversPromise) {
+    serversPromise = fetch('https://all.api.radio-browser.info/json/servers', {
+      signal: AbortSignal.timeout(8000),
+    })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status}`))))
       .then((servers: { name: string }[]) => {
-        const names = [...new Set(servers.map((s) => s.name))]
-        if (!names.length) throw new Error('no servers')
-        return `https://${names[Math.floor(Math.random() * names.length)]}`
+        const bases = [...new Set(servers.map((s) => `https://${s.name}`))]
+        if (!bases.length) throw new Error('no servers')
+        return shuffle(bases)
       })
-      .catch(() => FALLBACK_SERVERS[Math.floor(Math.random() * FALLBACK_SERVERS.length)])
+      .catch(() => shuffle([...FALLBACK_SERVERS]))
   }
-  return serverPromise
+  return serversPromise
 }
 
+// Individual servers are often down or overloaded (503s), so fail over across
+// the whole list instead of committing to one. Sticks with whichever worked last.
+let preferred: string | null = null
+
 async function api<T>(path: string): Promise<T> {
-  const base = await getServer()
-  const res = await fetch(`${base}${path}`)
-  if (!res.ok) throw new Error(`radio-browser ${res.status}`)
-  return res.json()
+  const servers = await getServers()
+  const order = preferred ? [preferred, ...servers.filter((s) => s !== preferred)] : servers
+  let lastError: unknown = new Error('no radio-browser servers reachable')
+  for (const base of order) {
+    try {
+      const res = await fetch(`${base}${path}`, { signal: AbortSignal.timeout(8000) })
+      if (!res.ok) throw new Error(`radio-browser ${res.status}`)
+      const data = (await res.json()) as T
+      preferred = base
+      return data
+    } catch (e) {
+      lastError = e
+      if (preferred === base) preferred = null
+    }
+  }
+  throw lastError
 }
 
 let countryPool: Promise<string[]> | null = null
@@ -103,7 +121,5 @@ export function fetchStations(cca2: string): Promise<Station[]> {
 
 /** API etiquette: register a click when a station is actually played. */
 export function registerClick(stationuuid: string): void {
-  getServer()
-    .then((base) => fetch(`${base}/json/url/${stationuuid}`))
-    .catch(() => {})
+  api(`/json/url/${stationuuid}`).catch(() => {})
 }
